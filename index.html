@@ -1,0 +1,1479 @@
+"""
+Сохраните этот код как app.py
+Установите Flask: pip install flask
+Запустите: python app.py
+"""
+
+import sqlite3
+import hashlib
+import random
+import os
+from datetime import datetime
+from functools import wraps
+from flask import Flask, request, redirect, url_for, session, flash, jsonify, g, render_template_string
+
+app = Flask(__name__)
+app.secret_key = os.urandom(24).hex()
+
+# Конфигурация
+ADMIN_PASSWORD = "admin123"
+BOT_USERNAME = "YourBotUsername"
+
+# Инициализация базы данных
+def init_db():
+    with sqlite3.connect('database.db') as conn:
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER UNIQUE,
+                username TEXT,
+                first_name TEXT,
+                balance INTEGER DEFAULT 0,
+                level INTEGER DEFAULT 1,
+                referrer_id INTEGER,
+                referrals_count INTEGER DEFAULT 0,
+                total_earned INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                description TEXT,
+                reward INTEGER DEFAULT 0,
+                task_type TEXT DEFAULT 'subscribe',
+                task_data TEXT,
+                is_active BOOLEAN DEFAULT 1
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS user_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                task_id INTEGER,
+                completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS nfts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                image_url TEXT,
+                rarity TEXT DEFAULT 'common',
+                price INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT 1
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS user_nft (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                nft_id INTEGER,
+                acquired_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS cases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                price INTEGER DEFAULT 0,
+                image_url TEXT
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS case_chances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                case_id INTEGER,
+                nft_id INTEGER,
+                chance INTEGER DEFAULT 0
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS withdrawals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                amount INTEGER DEFAULT 0,
+                wallet_address TEXT,
+                status TEXT DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        ''')
+        
+        # Добавляем тестовые данные
+        cursor.execute("SELECT COUNT(*) FROM nfts")
+        if cursor.fetchone()[0] == 0:
+            nfts = [
+                ('Обычный скин', '🎨', 'common', 10),
+                ('Редкий скин', '🌟', 'rare', 50),
+                ('Эпический скин', '✨', 'epic', 200),
+                ('Легендарный скин', '👑', 'legendary', 500)
+            ]
+            cursor.executemany("INSERT INTO nfts (name, image_url, rarity, price) VALUES (?,?,?,?)", nfts)
+        
+        cursor.execute("SELECT COUNT(*) FROM cases")
+        if cursor.fetchone()[0] == 0:
+            cases = [
+                ('Базовый кейс', 25, '📦'),
+                ('Продвинутый кейс', 75, '📦✨'),
+                ('Премиум кейс', 250, '📦👑')
+            ]
+            cursor.executemany("INSERT INTO cases (name, price, image_url) VALUES (?,?,?)", cases)
+        
+        cursor.execute("SELECT COUNT(*) FROM case_chances")
+        if cursor.fetchone()[0] == 0:
+            chances = [
+                (1, 1, 60), (1, 2, 30), (1, 3, 10),
+                (2, 2, 50), (2, 3, 30), (2, 4, 20),
+                (3, 3, 40), (3, 4, 35), (3, 1, 25)
+            ]
+            cursor.executemany("INSERT INTO case_chances (case_id, nft_id, chance) VALUES (?,?,?)", chances)
+        
+        cursor.execute("SELECT COUNT(*) FROM tasks")
+        if cursor.fetchone()[0] == 0:
+            tasks = [
+                ('Подписаться на канал', 'Подпишись на наш Telegram канал', 50, 'subscribe', '@channel'),
+                ('Пригласить друга', 'Приведи друга в игру', 100, 'referral', ''),
+                ('Вступить в чат', 'Вступи в наш чат', 75, 'subscribe', '@chat')
+            ]
+            cursor.executemany("INSERT INTO tasks (title, description, reward, task_type, task_data) VALUES (?,?,?,?,?)", tasks)
+        
+        cursor.execute("SELECT COUNT(*) FROM settings")
+        if cursor.fetchone()[0] == 0:
+            settings = [
+                ('min_withdrawal', '75'),
+                ('x2_price', '100'),
+                ('boost_chance_price', '50'),
+                ('support_contact', '@QwOERs')
+            ]
+            cursor.executemany("INSERT INTO settings (key, value) VALUES (?,?)", settings)
+        
+        cursor.execute("SELECT COUNT(*) FROM users")
+        if cursor.fetchone()[0] == 0:
+            cursor.execute("INSERT INTO users (telegram_id, username, first_name, balance) VALUES (?, ?, ?, ?)",
+                         [123456, 'test_user', 'Тест', 1000])
+        
+        conn.commit()
+
+# Вспомогательные функции
+def get_db():
+    db = getattr(g, '_database', None)
+    if db is None:
+        db = g._database = sqlite3.connect('database.db')
+        db.row_factory = sqlite3.Row
+    return db
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
+
+def query_db(query, args=(), one=False):
+    cur = get_db().execute(query, args)
+    rv = cur.fetchall()
+    cur.close()
+    return (rv[0] if rv else None) if one else rv
+
+def execute_db(query, args=()):
+    conn = get_db()
+    cur = conn.execute(query, args)
+    conn.commit()
+    return cur.lastrowid
+
+# Декораторы
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session:
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+def admin_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not session.get('is_admin'):
+            return redirect(url_for('admin_login'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+# HTML шаблоны
+INDEX_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Главная - Crypto Stars</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        .star-balance { font-size: 24px; font-weight: bold; color: #ffd700; }
+        .game-menu { display: grid; grid-template-columns: repeat(2, 1fr); gap: 15px; margin-top: 30px; }
+        .menu-item { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px; border-radius: 10px; text-align: center; text-decoration: none; transition: transform 0.3s; }
+        .menu-item:hover { transform: translateY(-5px); color: white; }
+        .level-progress { background: #f0f0f0; border-radius: 10px; height: 10px; margin-top: 10px; }
+        .level-progress-bar { background: linear-gradient(90deg, #ffd700, #ffa500); border-radius: 10px; height: 100%; width: 50%; }
+    </style>
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+            <div class="navbar-nav ms-auto">
+                <span class="navbar-text me-3 star-balance">⭐ {{ user.balance }}</span>
+                <a href="/logout" class="btn btn-outline-light">Выйти</a>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <div class="row">
+            <div class="col-md-8 mx-auto">
+                <div class="card">
+                    <div class="card-body">
+                        <h2>Привет, {{ user.first_name or user.username }}!</h2>
+                        <p>Уровень {{ user.level }}</p>
+                        <div class="level-progress"><div class="level-progress-bar"></div></div>
+                        
+                        <div class="game-menu">
+                            <a href="/tasks" class="menu-item"><h4>📋 Задания</h4><small>Зарабатывай Stars</small></a>
+                            <a href="/cases" class="menu-item"><h4>📦 Кейсы</h4><small>Получай NFT</small></a>
+                            <a href="/inventory" class="menu-item"><h4>🎨 Инвентарь</h4><small>Твои NFT</small></a>
+                            <a href="/profile" class="menu-item"><h4>👤 Профиль</h4><small>Статистика</small></a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+TASKS_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Задания - Crypto Stars</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+            <div class="navbar-nav"><a href="/" class="nav-link">На главную</a></div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <h2>📋 Доступные задания</h2>
+        <div class="row mt-4">
+            {% for task in tasks %}
+            <div class="col-md-6 mb-3">
+                <div class="card">
+                    <div class="card-body">
+                        <h5 class="card-title">{{ task.title }}</h5>
+                        <p class="card-text">{{ task.description }}</p>
+                        <p class="text-warning">⭐ Награда: {{ task.reward }}</p>
+                        {% if task.id in completed_ids %}
+                            <button class="btn btn-success" disabled>Выполнено</button>
+                        {% else %}
+                            <button class="btn btn-primary check-task" data-task-id="{{ task.id }}">Проверить</button>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+
+    <script>
+        document.querySelectorAll('.check-task').forEach(button => {
+            button.addEventListener('click', async function() {
+                const taskId = this.dataset.taskId;
+                const response = await fetch(`/check_task/${taskId}`, {method: 'POST'});
+                const result = await response.json();
+                if (result.success) {
+                    alert(`Задание выполнено! Получено ${result.reward} ⭐`);
+                    location.reload();
+                } else {
+                    alert(result.message);
+                }
+            });
+        });
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+CASES_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Кейсы - Crypto Stars</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        .case-card { cursor: pointer; transition: transform 0.3s; }
+        .case-card:hover { transform: translateY(-10px); }
+        .case-image { font-size: 100px; text-align: center; }
+        .result-modal { display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); background: white; padding: 30px; border-radius: 15px; box-shadow: 0 0 30px rgba(0,0,0,0.3); z-index: 1000; text-align: center; }
+        .overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.5); z-index: 999; }
+    </style>
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+            <div class="navbar-nav"><a href="/" class="nav-link">На главную</a></div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <h2>📦 Кейсы</h2>
+        <div class="row mt-4">
+            {% for case in cases %}
+            <div class="col-md-4 mb-4">
+                <div class="card case-card" onclick="openCase({{ case.id }})">
+                    <div class="card-body text-center">
+                        <div class="case-image">{{ case.image_url }}</div>
+                        <h5 class="card-title mt-3">{{ case.name }}</h5>
+                        <p class="card-text text-warning">⭐ {{ case.price }}</p>
+                        <button class="btn btn-primary">Открыть</button>
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+
+    <div class="overlay" id="overlay"></div>
+    <div class="result-modal" id="resultModal">
+        <h3>Результат открытия</h3>
+        <div id="resultImage" style="font-size: 80px; margin: 20px 0;"></div>
+        <h4 id="resultName"></h4>
+        <p id="resultRarity" class="text-muted"></p>
+        <button class="btn btn-primary" onclick="closeModal()">Закрыть</button>
+    </div>
+
+    <script>
+        async function openCase(caseId) {
+            const response = await fetch(`/open_case/${caseId}`, {method: 'POST'});
+            const result = await response.json();
+            if (result.success) {
+                document.getElementById('resultImage').textContent = result.nft.image_url;
+                document.getElementById('resultName').textContent = result.nft.name;
+                document.getElementById('resultRarity').textContent = 'Редкость: ' + result.nft.rarity;
+                document.getElementById('overlay').style.display = 'block';
+                document.getElementById('resultModal').style.display = 'block';
+            } else {
+                alert(result.message);
+            }
+        }
+        
+        function closeModal() {
+            document.getElementById('overlay').style.display = 'none';
+            document.getElementById('resultModal').style.display = 'none';
+            location.reload();
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+INVENTORY_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Инвентарь - Crypto Stars</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        .nft-card { transition: transform 0.3s; }
+        .nft-card:hover { transform: scale(1.05); }
+        .nft-image { font-size: 80px; text-align: center; }
+        .rarity-common { border: 3px solid #808080; }
+        .rarity-rare { border: 3px solid #4169E1; }
+        .rarity-epic { border: 3px solid #800080; }
+        .rarity-legendary { border: 3px solid #FFD700; }
+    </style>
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+            <div class="navbar-nav"><a href="/" class="nav-link">На главную</a></div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <h2>🎨 Мой инвентарь</h2>
+        {% if nfts %}
+        <div class="row mt-4">
+            {% for nft in nfts %}
+            <div class="col-md-3 mb-4">
+                <div class="card nft-card rarity-{{ nft.rarity }}">
+                    <div class="card-body text-center">
+                        <div class="nft-image">{{ nft.image_url }}</div>
+                        <h5 class="card-title mt-3">{{ nft.name }}</h5>
+                        <p class="card-text">
+                            <small class="text-muted">Редкость: {{ nft.rarity }}</small><br>
+                            <small>Получен: {{ nft.acquired_at[:10] }}</small>
+                        </p>
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div class="alert alert-info mt-4">У вас пока нет NFT. Откройте кейс, чтобы получить первый!</div>
+        {% endif %}
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+PROFILE_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Профиль - Crypto Stars</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+            <div class="navbar-nav"><a href="/" class="nav-link">На главную</a></div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <div class="row">
+            <div class="col-md-8 mx-auto">
+                <div class="card">
+                    <div class="card-body">
+                        <h2>👤 Профиль</h2>
+                        <div class="row mt-4">
+                            <div class="col-md-6">
+                                <h4>Информация</h4>
+                                <p><strong>Telegram ID:</strong> {{ user.telegram_id }}</p>
+                                <p><strong>Имя:</strong> {{ user.first_name or 'Не указано' }}</p>
+                                <p><strong>Username:</strong> @{{ user.username or 'Не указан' }}</p>
+                                <p><strong>Уровень:</strong> {{ user.level }}</p>
+                                <p><strong>Баланс:</strong> ⭐ {{ user.balance }}</p>
+                            </div>
+                            <div class="col-md-6">
+                                <h4>Статистика</h4>
+                                <p><strong>Рефералов:</strong> {{ user.referrals_count }}</p>
+                                <p><strong>Всего заработано:</strong> ⭐ {{ user.total_earned }}</p>
+                                <p><strong>Открыто кейсов:</strong> {{ stats.total_cases }}</p>
+                                <p><strong>Выполнено заданий:</strong> {{ stats.completed_tasks }}</p>
+                                <p><strong>Выведено:</strong> ⭐ {{ stats.total_withdrawn }}</p>
+                            </div>
+                        </div>
+                        
+                        <div class="mt-4">
+                            <h4>Реферальная ссылка</h4>
+                            <div class="input-group">
+                                <input type="text" class="form-control" value="https://t.me/{{ bot_username }}?start=ref{{ user.id }}" id="refLink" readonly>
+                                <button class="btn btn-primary" onclick="copyRefLink()">Копировать</button>
+                            </div>
+                        </div>
+                        
+                        <div class="mt-4">
+                            <a href="/withdraw" class="btn btn-success">Вывести Stars</a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        function copyRefLink() {
+            const link = document.getElementById('refLink');
+            link.select();
+            document.execCommand('copy');
+            alert('Ссылка скопирована!');
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+WITHDRAW_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Вывод средств - Crypto Stars</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+            <div class="navbar-nav">
+                <a href="/" class="nav-link">На главную</a>
+                <a href="/profile" class="nav-link">Профиль</a>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <div class="row">
+            <div class="col-md-6 mx-auto">
+                <div class="card">
+                    <div class="card-body">
+                        <h2>💰 Вывод Stars</h2>
+                        <p class="text-muted">Ваш баланс: ⭐ {{ user.balance }}</p>
+                        
+                        {% with messages = get_flashed_messages(with_categories=true) %}
+                            {% if messages %}
+                                {% for category, message in messages %}
+                                    <div class="alert alert-{{ category }}">{{ message }}</div>
+                                {% endfor %}
+                            {% endif %}
+                        {% endwith %}
+                        
+                        <form method="POST" class="mt-4">
+                            <div class="mb-3">
+                                <label for="amount" class="form-label">Сумма (мин. {{ min_withdrawal }})</label>
+                                <input type="number" class="form-control" id="amount" name="amount" 
+                                       min="{{ min_withdrawal }}" max="{{ user.balance }}" required>
+                            </div>
+                            <div class="mb-3">
+                                <label for="wallet" class="form-label">Адрес кошелька</label>
+                                <input type="text" class="form-control" id="wallet" name="wallet" required>
+                            </div>
+                            <button type="submit" class="btn btn-success w-100">Отправить заявку</button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+LANDING_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Crypto Stars - Зарабатывай играя</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        .hero { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 100px 0; text-align: center; }
+        .feature { padding: 50px 0; text-align: center; }
+        .feature-icon { font-size: 48px; margin-bottom: 20px; }
+    </style>
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+            <div class="navbar-nav">
+                <a href="/landing" class="nav-link">Главная</a>
+                <a href="/terms" class="nav-link">Пользовательское соглашение</a>
+            </div>
+        </div>
+    </nav>
+
+    <section class="hero">
+        <div class="container">
+            <h1 class="display-4">Crypto Stars</h1>
+            <p class="lead">Зарабатывай криптовалюту, играя в игры и открывая кейсы</p>
+            <a href="https://t.me/{{ bot_username }}" class="btn btn-light btn-lg mt-3">Играть в Telegram</a>
+        </div>
+    </section>
+
+    <section class="feature">
+        <div class="container">
+            <div class="row">
+                <div class="col-md-4">
+                    <div class="feature-icon">🎮</div>
+                    <h3>Играй</h3>
+                    <p>Выполняй задания и получай Stars</p>
+                </div>
+                <div class="col-md-4">
+                    <div class="feature-icon">📦</div>
+                    <h3>Открывай кейсы</h3>
+                    <p>Получай уникальные NFT</p>
+                </div>
+                <div class="col-md-4">
+                    <div class="feature-icon">💰</div>
+                    <h3>Выводи</h3>
+                    <p>Обменивай Stars на реальные деньги</p>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <footer class="bg-dark text-white py-4">
+        <div class="container text-center">
+            <p>По вопросам: <a href="https://t.me/QwOERs" class="text-white">@QwOERs</a></p>
+            <p><a href="/terms" class="text-white">Пользовательское соглашение</a></p>
+        </div>
+    </footer>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+TERMS_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Пользовательское соглашение - Crypto Stars</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+            <div class="navbar-nav"><a href="/landing" class="nav-link">Главная</a></div>
+        </div>
+    </nav>
+
+    <div class="container mt-5">
+        <div class="row">
+            <div class="col-md-8 mx-auto">
+                <h1>Пользовательское соглашение</h1>
+                <div class="mt-4">
+                    <p>Последнее обновление: 1 января 2024 г.</p>
+                    
+                    <h4>1. Общие положения</h4>
+                    <p>Настоящее пользовательское соглашение регулирует отношения между администрацией проекта Crypto Stars и пользователем по использованию сервисов проекта.</p>
+                    
+                    <h4>2. Предмет соглашения</h4>
+                    <p>Администрация предоставляет Пользователю возможность использования игрового сервиса Crypto Stars в Telegram.</p>
+                    
+                    <h4>3. Права и обязанности сторон</h4>
+                    <p>3.1. Пользователь обязуется:</p>
+                    <ul>
+                        <li>Не использовать сервис для противоправных действий</li>
+                        <li>Не пытаться взломать или нарушить работу сервиса</li>
+                        <li>Не создавать несколько аккаунтов для получения бонусов</li>
+                    </ul>
+                    
+                    <h4>4. Финансовые операции</h4>
+                    <p>4.1. Все финансовые операции осуществляются через Telegram Stars.</p>
+                    <p>4.2. Вывод средств осуществляется на указанный Пользователем кошелек.</p>
+                    
+                    <h4>5. Контакты</h4>
+                    <p>По всем вопросам: <a href="https://t.me/{{ support }}">{{ support }}</a></p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <footer class="bg-dark text-white py-4 mt-5">
+        <div class="container text-center">
+            <p><a href="https://t.me/{{ support }}" class="text-white">Поддержка</a></p>
+        </div>
+    </footer>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+LOGIN_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Вход - Crypto Stars</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/">Crypto Stars</a>
+        </div>
+    </nav>
+
+    <div class="container mt-5">
+        <div class="row">
+            <div class="col-md-6 mx-auto">
+                <div class="card">
+                    <div class="card-body">
+                        <h2 class="text-center">Вход в игру</h2>
+                        <div class="alert alert-info mt-4">
+                            <p>Для входа используйте ваш Telegram ID</p>
+                            <p>Демо: 123456</p>
+                        </div>
+                        
+                        <form method="POST" action="/auth" class="mt-4">
+                            <div class="mb-3">
+                                <label for="telegram_id" class="form-label">Telegram ID</label>
+                                <input type="number" class="form-control" id="telegram_id" name="telegram_id" value="123456" required>
+                            </div>
+                            <button type="submit" class="btn btn-primary w-100">Войти</button>
+                        </form>
+                        
+                        <div class="text-center mt-3">
+                            <a href="https://t.me/{{ bot_username }}" class="btn btn-success">Открыть бота</a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+ADMIN_LOGIN_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Админ панель - Вход</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+    <div class="container">
+        <div class="row justify-content-center mt-5">
+            <div class="col-md-4">
+                <div class="card">
+                    <div class="card-header"><h4 class="text-center">Вход в админ-панель</h4></div>
+                    <div class="card-body">
+                        {% with messages = get_flashed_messages(with_categories=true) %}
+                            {% if messages %}
+                                {% for category, message in messages %}
+                                    <div class="alert alert-{{ category }}">{{ message }}</div>
+                                {% endfor %}
+                            {% endif %}
+                        {% endwith %}
+                        
+                        <form method="POST">
+                            <div class="mb-3">
+                                <label for="password" class="form-label">Пароль</label>
+                                <input type="password" class="form-control" id="password" name="password" required>
+                            </div>
+                            <button type="submit" class="btn btn-primary w-100">Войти</button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+ADMIN_DASHBOARD_TEMPLATE = '''
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Админ панель - Dashboard</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="/admin">Админ панель</a>
+            <div class="navbar-nav">
+                <a class="nav-link" href="/admin/dashboard">Dashboard</a>
+                <a class="nav-link" href="/admin/tasks">Задания</a>
+                <a class="nav-link" href="/admin/users">Пользователи</a>
+                <a class="nav-link" href="/admin/withdrawals">Выводы</a>
+                <a class="nav-link" href="/admin/cases">Кейсы</a>
+                <a class="nav-link" href="/admin/nfts">NFT</a>
+                <a class="nav-link" href="/admin/settings">Настройки</a>
+                <a class="nav-link" href="/admin/logout">Выйти</a>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        <h2>Dashboard</h2>
+        <div class="row mt-4">
+            <div class="col-md-3">
+                <div class="card text-white bg-primary">
+                    <div class="card-body">
+                        <h5 class="card-title">Пользователи</h5>
+                        <p class="card-text display-4">{{ stats.users }}</p>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card text-white bg-success">
+                    <div class="card-body">
+                        <h5 class="card-title">Общий баланс</h5>
+                        <p class="card-text display-4">{{ stats.total_balance }}</p>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card text-white bg-warning">
+                    <div class="card-body">
+                        <h5 class="card-title">Ожидают вывода</h5>
+                        <p class="card-text display-4">{{ stats.pending_withdrawals }}</p>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-3">
+                <div class="card text-white bg-info">
+                    <div class="card-body">
+                        <h5 class="card-title">Всего NFT</h5>
+                        <p class="card-text display-4">{{ stats.total_nfts }}</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+'''
+
+# Маршруты
+@app.route('/')
+def index():
+    if 'user_id' in session:
+        user = query_db("SELECT * FROM users WHERE id = ?", [session['user_id']], one=True)
+        return render_template_string(INDEX_TEMPLATE, user=user)
+    return redirect(url_for('landing'))
+
+@app.route('/login')
+def login():
+    return render_template_string(LOGIN_TEMPLATE, bot_username=BOT_USERNAME)
+
+@app.route('/auth', methods=['POST'])
+def auth():
+    telegram_id = request.form.get('telegram_id')
+    if telegram_id:
+        user = query_db("SELECT * FROM users WHERE telegram_id = ?", [telegram_id], one=True)
+        if not user:
+            user_id = execute_db(
+                "INSERT INTO users (telegram_id, username, first_name) VALUES (?, ?, ?)",
+                [telegram_id, f"user_{telegram_id}", "User"]
+            )
+        else:
+            user_id = user['id']
+        session['user_id'] = user_id
+        return redirect(url_for('index'))
+    return redirect(url_for('login'))
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('landing'))
+
+@app.route('/tasks')
+@login_required
+def tasks():
+    user_id = session['user_id']
+    tasks_list = query_db("SELECT * FROM tasks WHERE is_active = 1")
+    completed_tasks = query_db("SELECT task_id FROM user_tasks WHERE user_id = ?", [user_id])
+    completed_ids = [t['task_id'] for t in completed_tasks]
+    return render_template_string(TASKS_TEMPLATE, tasks=tasks_list, completed_ids=completed_ids)
+
+@app.route('/check_task/<int:task_id>', methods=['POST'])
+@login_required
+def check_task(task_id):
+    user_id = session['user_id']
+    task = query_db("SELECT * FROM tasks WHERE id = ?", [task_id], one=True)
+    
+    if not task:
+        return jsonify({'success': False, 'message': 'Задание не найдено'})
+    
+    completed = query_db(
+        "SELECT * FROM user_tasks WHERE user_id = ? AND task_id = ?",
+        [user_id, task_id], one=True
+    )
+    
+    if completed:
+        return jsonify({'success': False, 'message': 'Задание уже выполнено'})
+    
+    execute_db(
+        "INSERT INTO user_tasks (user_id, task_id) VALUES (?, ?)",
+        [user_id, task_id]
+    )
+    
+    execute_db(
+        "UPDATE users SET balance = balance + ? WHERE id = ?",
+        [task['reward'], user_id]
+    )
+    
+    return jsonify({'success': True, 'reward': task['reward']})
+
+@app.route('/cases')
+@login_required
+def cases():
+    cases_list = query_db("SELECT * FROM cases")
+    return render_template_string(CASES_TEMPLATE, cases=cases_list)
+
+@app.route('/open_case/<int:case_id>', methods=['POST'])
+@login_required
+def open_case(case_id):
+    user_id = session['user_id']
+    case = query_db("SELECT * FROM cases WHERE id = ?", [case_id], one=True)
+    
+    if not case:
+        return jsonify({'success': False, 'message': 'Кейс не найден'})
+    
+    user = query_db("SELECT * FROM users WHERE id = ?", [user_id], one=True)
+    
+    if user['balance'] < case['price']:
+        return jsonify({'success': False, 'message': 'Недостаточно Stars'})
+    
+    chances = query_db(
+        "SELECT * FROM case_chances WHERE case_id = ?",
+        [case_id]
+    )
+    
+    if not chances:
+        return jsonify({'success': False, 'message': 'Кейс не настроен'})
+    
+    total_chance = sum(c['chance'] for c in chances)
+    rand = random.randint(1, total_chance)
+    
+    cumulative = 0
+    selected_nft = None
+    for chance in chances:
+        cumulative += chance['chance']
+        if rand <= cumulative:
+            selected_nft = query_db("SELECT * FROM nfts WHERE id = ?", [chance['nft_id']], one=True)
+            break
+    
+    execute_db("UPDATE users SET balance = balance - ? WHERE id = ?", [case['price'], user_id])
+    execute_db(
+        "INSERT INTO user_nft (user_id, nft_id) VALUES (?, ?)",
+        [user_id, selected_nft['id']]
+    )
+    
+    return jsonify({
+        'success': True,
+        'nft': {
+            'name': selected_nft['name'],
+            'image_url': selected_nft['image_url'],
+            'rarity': selected_nft['rarity']
+        }
+    })
+
+@app.route('/inventory')
+@login_required
+def inventory():
+    user_id = session['user_id']
+    nfts = query_db("""
+        SELECT n.*, un.acquired_at 
+        FROM user_nft un
+        JOIN nfts n ON un.nft_id = n.id
+        WHERE un.user_id = ?
+        ORDER BY un.acquired_at DESC
+    """, [user_id])
+    return render_template_string(INVENTORY_TEMPLATE, nfts=nfts)
+
+@app.route('/profile')
+@login_required
+def profile():
+    user_id = session['user_id']
+    user = query_db("SELECT * FROM users WHERE id = ?", [user_id], one=True)
+    
+    stats = {
+        'total_cases': query_db("SELECT COUNT(*) FROM user_nft WHERE user_id = ?", [user_id], one=True)[0],
+        'total_withdrawn': query_db("SELECT SUM(amount) FROM withdrawals WHERE user_id = ? AND status = 'completed'", [user_id], one=True)[0] or 0,
+        'completed_tasks': query_db("SELECT COUNT(*) FROM user_tasks WHERE user_id = ?", [user_id], one=True)[0]
+    }
+    
+    return render_template_string(PROFILE_TEMPLATE, user=user, stats=stats, bot_username=BOT_USERNAME)
+
+@app.route('/withdraw', methods=['GET', 'POST'])
+@login_required
+def withdraw():
+    user_id = session['user_id']
+    user = query_db("SELECT * FROM users WHERE id = ?", [user_id], one=True)
+    
+    min_withdrawal = query_db("SELECT value FROM settings WHERE key = 'min_withdrawal'", one=True)[0]
+    
+    if request.method == 'POST':
+        amount = int(request.form.get('amount', 0))
+        wallet = request.form.get('wallet')
+        
+        if amount < int(min_withdrawal):
+            flash(f'Минимальная сумма вывода: {min_withdrawal} Stars', 'danger')
+        elif amount > user['balance']:
+            flash('Недостаточно средств', 'danger')
+        else:
+            execute_db(
+                "INSERT INTO withdrawals (user_id, amount, wallet_address) VALUES (?, ?, ?)",
+                [user_id, amount, wallet]
+            )
+            execute_db(
+                "UPDATE users SET balance = balance - ? WHERE id = ?",
+                [amount, user_id]
+            )
+            flash('Заявка на вывод создана', 'success')
+            return redirect(url_for('profile'))
+    
+    return render_template_string(WITHDRAW_TEMPLATE, user=user, min_withdrawal=min_withdrawal)
+
+@app.route('/landing')
+def landing():
+    return render_template_string(LANDING_TEMPLATE, bot_username=BOT_USERNAME)
+
+@app.route('/terms')
+def terms():
+    support = query_db("SELECT value FROM settings WHERE key = 'support_contact'", one=True)[0]
+    return render_template_string(TERMS_TEMPLATE, support=support)
+
+# Админ маршруты
+@app.route('/admin/login', methods=['GET', 'POST'])
+def admin_login():
+    if request.method == 'POST':
+        password = request.form.get('password')
+        if password == ADMIN_PASSWORD:
+            session['is_admin'] = True
+            return redirect(url_for('admin_dashboard'))
+        flash('Неверный пароль', 'danger')
+    return render_template_string(ADMIN_LOGIN_TEMPLATE)
+
+@app.route('/admin/logout')
+def admin_logout():
+    session.pop('is_admin', None)
+    return redirect(url_for('admin_login'))
+
+@app.route('/admin')
+@app.route('/admin/dashboard')
+@admin_required
+def admin_dashboard():
+    stats = {
+        'users': query_db("SELECT COUNT(*) FROM users", one=True)[0],
+        'total_balance': query_db("SELECT SUM(balance) FROM users", one=True)[0] or 0,
+        'pending_withdrawals': query_db("SELECT COUNT(*) FROM withdrawals WHERE status = 'pending'", one=True)[0],
+        'total_nfts': query_db("SELECT COUNT(*) FROM nfts", one=True)[0]
+    }
+    return render_template_string(ADMIN_DASHBOARD_TEMPLATE, stats=stats)
+
+@app.route('/admin/tasks')
+@admin_required
+def admin_tasks():
+    tasks_list = query_db("SELECT * FROM tasks ORDER BY id DESC")
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Управление заданиями</title>
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    </head>
+    <body>
+        <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+            <div class="container">
+                <a class="navbar-brand" href="/admin">Админ панель</a>
+                <div class="navbar-nav">
+                    <a class="nav-link" href="/admin/dashboard">Dashboard</a>
+                    <a class="nav-link" href="/admin/tasks">Задания</a>
+                    <a class="nav-link" href="/admin/users">Пользователи</a>
+                    <a class="nav-link" href="/admin/withdrawals">Выводы</a>
+                    <a class="nav-link" href="/admin/cases">Кейсы</a>
+                    <a class="nav-link" href="/admin/nfts">NFT</a>
+                    <a class="nav-link" href="/admin/settings">Настройки</a>
+                    <a class="nav-link" href="/admin/logout">Выйти</a>
+                </div>
+            </div>
+        </nav>
+        
+        <div class="container mt-4">
+            <h2>Управление заданиями</h2>
+            <button class="btn btn-primary mb-3" data-bs-toggle="modal" data-bs-target="#addTaskModal">Добавить задание</button>
+            
+            <table class="table">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Название</th>
+                        <th>Описание</th>
+                        <th>Награда</th>
+                        <th>Активно</th>
+                        <th>Действия</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for task in tasks %}
+                    <tr>
+                        <td>{{ task.id }}</td>
+                        <td>{{ task.title }}</td>
+                        <td>{{ task.description }}</td>
+                        <td>{{ task.reward }}</td>
+                        <td>{% if task.is_active %}✅{% else %}❌{% endif %}</td>
+                        <td>
+                            <a href="/admin/tasks/delete/{{ task.id }}" class="btn btn-sm btn-danger" onclick="return confirm('Удалить?')">🗑️</a>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        <div class="modal fade" id="addTaskModal">
+            <div class="modal-dialog">
+                <div class="modal-content">
+                    <div class="modal-header">
+                        <h5 class="modal-title">Добавить задание</h5>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                    </div>
+                    <form method="POST" action="/admin/tasks/add">
+                        <div class="modal-body">
+                            <div class="mb-3">
+                                <label class="form-label">Название</label>
+                                <input type="text" class="form-control" name="title" required>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label">Описание</label>
+                                <textarea class="form-control" name="description" required></textarea>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label">Награда</label>
+                                <input type="number" class="form-control" name="reward" required>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label">Тип</label>
+                                <select class="form-control" name="task_type">
+                                    <option value="subscribe">Подписка</option>
+                                    <option value="referral">Реферал</option>
+                                </select>
+                            </div>
+                            <div class="mb-3">
+                                <label class="form-label">Данные</label>
+                                <input type="text" class="form-control" name="task_data">
+                            </div>
+                        </div>
+                        <div class="modal-footer">
+                            <button type="submit" class="btn btn-primary">Сохранить</button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+
+        <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+    </body>
+    </html>
+    ''', tasks=tasks_list)
+
+@app.route('/admin/tasks/add', methods=['POST'])
+@admin_required
+def admin_add_task():
+    title = request.form.get('title')
+    description = request.form.get('description')
+    reward = request.form.get('reward')
+    task_type = request.form.get('task_type')
+    task_data = request.form.get('task_data')
+    
+    execute_db(
+        "INSERT INTO tasks (title, description, reward, task_type, task_data) VALUES (?, ?, ?, ?, ?)",
+        [title, description, reward, task_type, task_data]
+    )
+    flash('Задание добавлено', 'success')
+    return redirect(url_for('admin_tasks'))
+
+@app.route('/admin/tasks/delete/<int:task_id>')
+@admin_required
+def admin_delete_task(task_id):
+    execute_db("DELETE FROM tasks WHERE id=?", [task_id])
+    flash('Задание удалено', 'success')
+    return redirect(url_for('admin_tasks'))
+
+@app.route('/admin/users')
+@admin_required
+def admin_users():
+    users = query_db("SELECT * FROM users ORDER BY id DESC LIMIT 100")
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Пользователи</title>
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    </head>
+    <body>
+        <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+            <div class="container">
+                <a class="navbar-brand" href="/admin">Админ панель</a>
+                <div class="navbar-nav">
+                    <a class="nav-link" href="/admin/dashboard">Dashboard</a>
+                    <a class="nav-link" href="/admin/tasks">Задания</a>
+                    <a class="nav-link" href="/admin/users">Пользователи</a>
+                    <a class="nav-link" href="/admin/withdrawals">Выводы</a>
+                    <a class="nav-link" href="/admin/cases">Кейсы</a>
+                    <a class="nav-link" href="/admin/nfts">NFT</a>
+                    <a class="nav-link" href="/admin/settings">Настройки</a>
+                    <a class="nav-link" href="/admin/logout">Выйти</a>
+                </div>
+            </div>
+        </nav>
+        
+        <div class="container mt-4">
+            <h2>Пользователи</h2>
+            <table class="table">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Telegram ID</th>
+                        <th>Username</th>
+                        <th>Имя</th>
+                        <th>Баланс</th>
+                        <th>Уровень</th>
+                        <th>Рефералов</th>
+                        <th>Дата</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for user in users %}
+                    <tr>
+                        <td>{{ user.id }}</td>
+                        <td>{{ user.telegram_id }}</td>
+                        <td>{{ user.username }}</td>
+                        <td>{{ user.first_name }}</td>
+                        <td>{{ user.balance }}</td>
+                        <td>{{ user.level }}</td>
+                        <td>{{ user.referrals_count }}</td>
+                        <td>{{ user.created_at[:10] }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+    </body>
+    </html>
+    ''', users=users)
+
+@app.route('/admin/withdrawals')
+@admin_required
+def admin_withdrawals():
+    withdrawals = query_db(
+        "SELECT w.*, u.username FROM withdrawals w JOIN users u ON w.user_id = u.id WHERE w.status = 'pending' ORDER BY w.id DESC"
+    )
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Выводы</title>
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    </head>
+    <body>
+        <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+            <div class="container">
+                <a class="navbar-brand" href="/admin">Админ панель</a>
+                <div class="navbar-nav">
+                    <a class="nav-link" href="/admin/dashboard">Dashboard</a>
+                    <a class="nav-link" href="/admin/tasks">Задания</a>
+                    <a class="nav-link" href="/admin/users">Пользователи</a>
+                    <a class="nav-link" href="/admin/withdrawals">Выводы</a>
+                    <a class="nav-link" href="/admin/cases">Кейсы</a>
+                    <a class="nav-link" href="/admin/nfts">NFT</a>
+                    <a class="nav-link" href="/admin/settings">Настройки</a>
+                    <a class="nav-link" href="/admin/logout">Выйти</a>
+                </div>
+            </div>
+        </nav>
+        
+        <div class="container mt-4">
+            <h2>Заявки на вывод</h2>
+            <table class="table">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Пользователь</th>
+                        <th>Сумма</th>
+                        <th>Кошелек</th>
+                        <th>Дата</th>
+                        <th>Действия</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for w in withdrawals %}
+                    <tr>
+                        <td>{{ w.id }}</td>
+                        <td>{{ w.username }}</td>
+                        <td>{{ w.amount }}</td>
+                        <td>{{ w.wallet_address }}</td>
+                        <td>{{ w.created_at[:10] }}</td>
+                        <td>
+                            <a href="/admin/withdrawal/{{ w.id }}/approve" class="btn btn-sm btn-success">✅</a>
+                            <a href="/admin/withdrawal/{{ w.id }}/reject" class="btn btn-sm btn-danger">❌</a>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+    </body>
+    </html>
+    ''', withdrawals=withdrawals)
+
+@app.route('/admin/withdrawal/<int:withdrawal_id>/<action>')
+@admin_required
+def admin_process_withdrawal(withdrawal_id, action):
+    withdrawal = query_db("SELECT * FROM withdrawals WHERE id = ?", [withdrawal_id], one=True)
+    
+    if action == 'approve':
+        execute_db(
+            "UPDATE withdrawals SET status = 'completed' WHERE id = ?",
+            [withdrawal_id]
+        )
+        flash('Вывод подтвержден', 'success')
+    elif action == 'reject':
+        execute_db(
+            "UPDATE users SET balance = balance + ? WHERE id = ?",
+            [withdrawal['amount'], withdrawal['user_id']]
+        )
+        execute_db(
+            "UPDATE withdrawals SET status = 'rejected' WHERE id = ?",
+            [withdrawal_id]
+        )
+        flash('Вывод отклонен', 'success')
+    
+    return redirect(url_for('admin_withdrawals'))
+
+@app.route('/admin/settings')
+@admin_required
+def admin_settings():
+    settings = {}
+    for key in ['min_withdrawal', 'x2_price', 'boost_chance_price', 'support_contact']:
+        val = query_db("SELECT value FROM settings WHERE key = ?", [key], one=True)
+        settings[key] = val[0] if val else ''
+    
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Настройки</title>
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    </head>
+    <body>
+        <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+            <div class="container">
+                <a class="navbar-brand" href="/admin">Админ панель</a>
+                <div class="navbar-nav">
+                    <a class="nav-link" href="/admin/dashboard">Dashboard</a>
+                    <a class="nav-link" href="/admin/tasks">Задания</a>
+                    <a class="nav-link" href="/admin/users">Пользователи</a>
+                    <a class="nav-link" href="/admin/withdrawals">Выводы</a>
+                    <a class="nav-link" href="/admin/cases">Кейсы</a>
+                    <a class="nav-link" href="/admin/nfts">NFT</a>
+                    <a class="nav-link" href="/admin/settings">Настройки</a>
+                    <a class="nav-link" href="/admin/logout">Выйти</a>
+                </div>
+            </div>
+        </nav>
+        
+        <div class="container mt-4">
+            <h2>Настройки</h2>
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    {% for category, message in messages %}
+                        <div class="alert alert-{{ category }}">{{ message }}</div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+            
+            <form method="POST" action="/admin/settings/update" class="mt-4">
+                <div class="mb-3">
+                    <label class="form-label">Мин. сумма вывода</label>
+                    <input type="number" class="form-control" name="min_withdrawal" value="{{ settings.min_withdrawal }}">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Цена X2 ивента</label>
+                    <input type="number" class="form-control" name="x2_price" value="{{ settings.x2_price }}">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Цена буста шансов</label>
+                    <input type="number" class="form-control" name="boost_chance_price" value="{{ settings.boost_chance_price }}">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Контакты поддержки</label>
+                    <input type="text" class="form-control" name="support_contact" value="{{ settings.support_contact }}">
+                </div>
+                <button type="submit" class="btn btn-primary">Сохранить</button>
+            </form>
+        </div>
+        <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+    </body>
+    </html>
+    ''', settings=settings)
+
+@app.route('/admin/settings/update', methods=['POST'])
+@admin_required
+def admin_update_settings():
+    for key in ['min_withdrawal', 'x2_price', 'boost_chance_price', 'support_contact']:
+        value = request.form.get(key)
+        if value:
+            execute_db(
+                "UPDATE settings SET value = ? WHERE key = ?",
+                [value, key]
+            )
+    flash('Настройки сохранены', 'success')
+    return redirect(url_for('admin_settings'))
+
+# API для бота
+@app.route('/api/user/<int:telegram_id>')
+def api_get_user(telegram_id):
+    user = query_db("SELECT * FROM users WHERE telegram_id = ?", [telegram_id], one=True)
+    if user:
+        return jsonify(dict(user))
+    return jsonify({'error': 'User not found'}), 404
+
+@app.route('/api/user/create', methods=['POST'])
+def api_create_user():
+    data = request.json
+    try:
+        user_id = execute_db(
+            "INSERT INTO users (telegram_id, username, first_name, referrer_id) VALUES (?, ?, ?, ?)",
+            [data['telegram_id'], data.get('username'), data.get('first_name'), data.get('referrer_id')]
+        )
+        return jsonify({'success': True, 'user_id': user_id})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+
+if __name__ == '__main__':
+    init_db()
+    print("🚀 Сервер запущен! http://localhost:5000")
+    print("👤 Тестовый пользователь: Telegram ID 123456")
+    print("🔑 Админ пароль: admin123")
+    app.run(debug=True, host='0.0.0.0', port=5000)
